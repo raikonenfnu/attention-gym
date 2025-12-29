@@ -26,6 +26,8 @@ from torch.nn.attention.flex_attention import (
 )
 from torch._inductor.runtime.benchmarking import benchmarker
 
+from attn_gym.fav3 import get_attention_kernel
+
 import warnings
 
 warnings.filterwarnings("ignore", message=".*dynamo_pgo force disabled.*")
@@ -68,7 +70,7 @@ def safe_backend(backend_name=None):
 
 
 # Type definitions
-Backend = Literal["math", "efficient", "cudnn", "fav2", "fav3", "fakv", "og-eager"]
+Backend = Literal["math", "efficient", "cudnn", "fav2", "fav3", "fakv", "og-eager", "triton_fav3"]
 AttentionType = Literal[
     "noop",
     "causal",
@@ -86,7 +88,7 @@ SpeedupType = Literal["fwd", "bwd"]
 
 torch._dynamo.config.automatic_dynamic_shapes = False
 # Needed since changing args to function causes recompiles
-torch._dynamo.config.recompile_limit = 1000
+# torch._dynamo.config.recompile_limit = 1000
 
 
 def benchmark_torch_function_in_microseconds(func: Callable, *args, **kwargs) -> float:
@@ -415,6 +417,24 @@ def run_flex_attention(
     )
     return add_metrics_to_result(config, result)
 
+def run_single_triton_fav3(
+    config: ExperimentConfig,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    out_compile: torch.Tensor,
+    score_mod: Optional[Callable],
+    block_mask: Optional[BlockMask],
+    mask_kwargs: dict,
+):
+    batch_size, q_heads, q_seq_len, kv_heads, kv_seq_len, head_dim = config.shape
+    if config.attn_type not in ["noop", "causal"]:
+        raise NotImplementedError(f"Have not implemented fav3 triton mode for {config.attn_type}")
+    is_causal = config.attn_type == "causal"
+    kernel = get_attention_kernel(batch_size, q_heads, kv_heads, q_seq_len, kv_seq_len, head_dim, is_causal, config.dtype, "bshd", arg_persistent=False)
+    forward_triton_fav3_time = benchmark_torch_function_in_microseconds(kernel)
+    return forward_triton_fav3_time
+
 
 def run_single_experiment(
     config: ExperimentConfig,
@@ -439,6 +459,7 @@ def run_single_experiment(
         nested_tensors=config.attn_type == "document_mask",
     )
     score_mod = generate_score_mod(config.attn_type, config.shape)
+    block_q = 256; block_kv = 128
     block_mask, mask_kwargs = generate_block_mask(
         config.attn_type, config.shape, block_q, block_kv
     )
@@ -475,33 +496,33 @@ def run_single_experiment(
                 merged.update(selected_override)
                 kernel_options = merged
 
-    if max_autotune:
-        compiled_sdpa = torch.compile(
-            flex_attention, dynamic=dynamic, mode="max-autotune-no-cudagraphs"
-        )
-    else:
-        compiled_sdpa = torch.compile(flex_attention, dynamic=dynamic)
+    # if max_autotune:
+    #     compiled_sdpa = torch.compile(
+    #         flex_attention, dynamic=dynamic, mode="max-autotune-no-cudagraphs"
+    #     )
+    # else:
+    #     compiled_sdpa = torch.compile(flex_attention, dynamic=dynamic)
 
-    out_compile = compiled_sdpa(
-        query=query,
-        key=key,
-        value=value,
-        score_mod=score_mod,
-        block_mask=block_mask,
-        enable_gqa=True,
-        kernel_options=kernel_options,
-    )
+    # out_compile = compiled_sdpa(
+    #     query=query,
+    #     key=key,
+    #     value=value,
+    #     score_mod=score_mod,
+    #     block_mask=block_mask,
+    #     enable_gqa=True,
+    #     kernel_options=kernel_options,
+    # )
 
-    forward_compiled_time = benchmark_torch_function_in_microseconds(
-        compiled_sdpa,
-        query,
-        key,
-        value,
-        score_mod=score_mod,
-        block_mask=block_mask,
-        enable_gqa=True,
-        kernel_options=kernel_options,
-    )
+    # forward_compiled_time = benchmark_torch_function_in_microseconds(
+    #     compiled_sdpa,
+    #     query,
+    #     key,
+    #     value,
+    #     score_mod=score_mod,
+    #     block_mask=block_mask,
+    #     enable_gqa=True,
+    #     kernel_options=kernel_options,
+    # )
 
     results = {}
     for backend in config.backends:
@@ -517,6 +538,21 @@ def run_single_experiment(
                 mask_kwargs,
                 backend,
             )
+        if backend in ["triton_fav3"]:
+            if config.attn_type in ["noop", "causal"]:
+                results[backend] = run_single_triton_fav3(
+                    config,
+                    query,
+                    key,
+                    value,
+                    out_compile,
+                    score_mod,
+                    block_mask,
+                    mask_kwargs,
+                    backend,
+                )
+            else:
+                results[backend] = forward_compiled_time
         else:  # sdpa
             results[backend] = run_single_backend_sdpa(
                 config,
@@ -957,7 +993,7 @@ def get_kernel_options(
         "sliding_window": None,
         "document_mask": {
             "BLOCK_N": 32,
-            "BLOCK_M": 128,
+            "BLOCK_M": 256,
             "fwd_num_warps": 8,
             "fwd_num_stages": 4,
             "BLOCK_M1": 64,
@@ -1019,6 +1055,7 @@ def get_backend_context(backend: Backend):
         "fav3": nullcontext(),
         "fakv": nullcontext(),
         "og-eager": nullcontext(),
+        "triton_fav3": nullcontext(),
     }
 
     if backend not in backends:
